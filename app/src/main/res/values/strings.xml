@@ -3,19 +3,29 @@
     <string name="app_name">MP3 Looper</string>
     <string name="browse_button">Browse MP3</string>
     <string name="enter_path_button">Enter Path</string>
+    <string name="manual_path_hint" translatable="false">/sdcard/Music/file.mp3</string>
     <string name="selected_file_label">Saved MP3 file</string>
     <string name="current_folder_label">Browse external storage</string>
     <string name="storage_roots_label">Choose a storage folder</string>
     <string name="up_button">Go Up</string>
     <string name="status_idle">No MP3 selected yet.</string>
-    <string name="status_ready">Saved. Playback service will keep looping it.</string>
+    <string name="status_playing">Looping now. It keeps playing with the screen off and restarts after a reboot.</string>
+    <string name="status_starting">Starting the loop…</string>
+    <string name="status_stopped">Stopped by you. Open the app or press Play to loop again.</string>
+    <string name="control_start">Play on loop</string>
+    <string name="control_stop">Stop playback</string>
+    <string name="battery_button">Ignore battery optimization</string>
     <string name="no_file_selected">No MP3 selected.</string>
     <string name="saved_and_started">Saved path and started looping.</string>
     <string name="notification_text">Looping the saved MP3 file</string>
     <string name="empty_folder">No folders or MP3 files here.</string>
+    <string name="loading_folder">Loading…</string>
     <string name="error_no_file_selected">No file selected.</string>
-    <string name="error_file_missing">Saved file is missing.</string>
+    <string name="error_file_missing">Saved file is missing (waiting for storage).</string>
+    <string name="error_file_unreadable">Saved file cannot be read (check storage permission).</string>
     <string name="error_storage_unavailable">External storage is not available.</string>
     <string name="error_open_folder">Cannot open this folder.</string>
-    <string name="error_cannot_play">Cannot play the selected MP3.</string>
+    <string name="error_cannot_play">Cannot play the selected MP3, retrying…</string>
+    <string name="error_permission_needed">Storage permission is required to browse MP3 files.</string>
+    <string name="error_battery_settings">This device does not expose battery optimization settings.</string>
 </resources>

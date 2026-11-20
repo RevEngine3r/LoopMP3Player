@@ -1,25 +1,50 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+    <!-- Reading the MP3 by path: install-time grant on Android 4, runtime grant on 6+.
+         ScopedStorage: on Android 4.0.3 - the device this app exists for - there is no
+         alternative, and READ_MEDIA_AUDIO below covers Android 13+. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+    <!-- Android 13+ replacement for READ_EXTERNAL_STORAGE. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Keeps the CPU alive so the loop survives the screen turning off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Allows the loop to keep running as a foreground service on Android 9+. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Only used on Android 6+ to stop Doze from freezing the playback process: an
+         always-on music loop is exactly the acceptable-use case for this. -->
+    <uses-permission
+        android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+        tools:ignore="BatteryLife" />
 
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"
         android:icon="@android:drawable/ic_media_play"
         android:label="@string/app_name"
-        android:theme="@style/AppTheme">
+        android:requestLegacyExternalStorage="true"
+        android:theme="@style/AppTheme"
+        tools:ignore="DataExtractionRules">
 
         <activity
             android:name=".FileBrowserActivity"
             android:exported="false" />
 
+        <!-- singleTask: tapping the icon always brings the running instance to the front
+             instead of stacking a second one, and that visit also re-checks playback. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:label="@string/app_name">
+            android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
 
@@ -27,21 +52,37 @@
             </intent-filter>
         </activity>
 
+        <!-- stopWithTask=false: clearing the app from Recents must not kill the loop. -->
         <service
             android:name=".PlaybackService"
             android:enabled="true"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback"
+            android:stopWithTask="false" />
 
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"
             android:exported="true">
+            <!-- Boot (all vendor spellings) plus every later wakeup that could find the
+                 loop dead: unlock, storage finally mounted, app updated, own alarm. -->
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.USER_PRESENT" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MEDIA_MOUNTED" />
+                <action android:name="android.intent.action.MEDIA_SCANNER_FINISHED" />
                 <data android:scheme="file" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.example.mp3looper.action.CHECK_PLAYBACK" />
             </intent-filter>
         </receiver>
     </application>
