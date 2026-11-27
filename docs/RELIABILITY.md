@@ -32,18 +32,23 @@ sleep, reboots, app updates, a pulled SD card and the low-memory killer.
 | --- | --- |
 | No wake lock: with the screen off the CPU sleeps and the loop dies. `setWakeMode()` alone is dropped when the player is stopped/re-prepared | `setWakeMode(PARTIAL_WAKE_LOCK)` **plus** an explicit non-reference-counted partial wake lock held for the whole playback session |
 | Device slept through the loop seam / OEM "sleep policy" killed audio | same wake lock, plus `onCompletion` restart as a second looping mechanism |
-| `setLooping(true)` silently ignored by some OEM builds → the file ended once and never restarted | `onCompletion` → `seekTo(0)` + `start()`, full re-prepare if that throws |
+| `setLooping(true)` silently ignored by some OEM builds → the file ended once and never restarted | `onCompletion` → `seekTo(0)` → `onSeekComplete` → `start()`, with a 750 ms seek-callback fallback and full re-prepare if seeking throws |
+| Seek completion callback is lost after the MP3 reaches its end | a timed seam message starts the already-prepared player even when that callback never arrives |
+| Cached duration underestimates a VBR MP3 | duration is refreshed at the expected boundary; elapsed playback time alone never truncates a healthy player |
 | Audio server restart (`MEDIA_ERROR_SERVER_DIED`) released the player with no recovery | `onError` → `retryLater()` |
 | Process killed by the low-memory killer and never restarted | foreground service + ongoing notification, `START_STICKY`, 5-minute `ELAPSED_REALTIME_WAKEUP` self-restart alarm, `stopWithTask="false"`, `onTaskRemoved` re-arms the alarm |
-| Silent stall: player object alive but no samples flowing, `isPlaying()` lying | 20 s watchdog: `start()` nudge first (gap-free), then re-prepare; after 3 failed nudges the player is replaced |
+| Silent stall: player object alive but no samples flowing, `isPlaying()` lying | 2 s watchdog checks actual position progress; `start()` nudge first (gap-free), then re-prepare; a frozen position fails after 10 s |
 | Doze/app-standby freezing the process on newer Android | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` one-tap button, shown only when relevant |
 
 ## Full defence-in-depth ladder
 
 ```
 loop is fine                      → nothing happens (no gap)
-loop stalled, player usable       → player.start()                       (≤ 20 s)
-player broken                     → new MediaPlayer + prepare + start    (≤ 20 s)
+native loop ignored, file ends    → seekTo(0) → onSeekComplete → start()
+seek callback lost                → timed start of prepared player       (≤ 750 ms)
+loop stalled, player usable       → player.start()                       (≤ 2 s)
+position frozen                   → revive, then re-prepare               (≤ 10 s freeze)
+player broken                     → new MediaPlayer + prepare + start    (≤ 2 s)
 prepare failed / file missing     → retry with 3s,10s,30s,1m,3m,10m backoff
 service killed, process alive     → START_STICKY redelivers start
 process killed                    → RestartScheduler alarm (≤ 5 min) + BootReceiver on next unlock

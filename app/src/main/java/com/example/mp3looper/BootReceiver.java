@@ -42,15 +42,12 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
 
-        if (PlaybackService.isPlaying()) {
-            // Already looping; just keep the safety-net alarm alive.
-            RestartScheduler.scheduleOnce(context, NEXT_TRY_MS);
-            return;
-        }
-
         Log.i(TAG, "Wakeup (" + action + "), making sure playback runs");
-        PlaybackService.start(context);
+        // Schedule first: a denied start must replace this with its shorter retry alarm.
         RestartScheduler.scheduleOnce(context, NEXT_TRY_MS);
+        // Always ask the service to verify. The cached playing flag cannot prove that
+        // MediaPlayer is still advancing, and starting an existing service is idempotent.
+        PlaybackService.start(context);
     }
 
     private boolean isWakeupAction(String action) {

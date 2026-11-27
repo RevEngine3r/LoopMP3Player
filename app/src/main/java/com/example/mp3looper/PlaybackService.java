@@ -23,7 +23,6 @@ import android.util.Log;
 import android.widget.Toast;
 
 import java.io.File;
-import java.io.IOException;
 
 /**
  * Loops the saved MP3 forever.
@@ -36,18 +35,21 @@ import java.io.IOException;
  *   <li>Every call into MediaPlayer is inside a try/catch: on legacy players
  *       {@code setLooping()} and {@code start()} may throw, and one stray exception
  *       killed the whole process.</li>
- *   <li>{@code setLooping(true)} plus an {@code onCompletion} restart: whichever the
- *       device honours keeps the loop closed.</li>
+ *   <li>{@code setLooping(true)}, an {@code onCompletion} restart after a completed seek,
+ *       a timed seek-callback fallback, and the playback watchdog independently keep the
+ *       loop closed.</li>
  *   <li>Partial wake lock + {@code setWakeMode()}: otherwise the CPU sleeps and
  *       playback stops a while after the screen goes off.</li>
- *   <li>A watchdog re-verifies every 20 seconds that audio is really going out: it first
- *       nudges a stalled player back with {@code start()} (no audible gap) and only then
- *       re-prepares. Failures retry with backoff instead of {@code stopSelf()} - a missing
- *       file right after boot is normal, because storage mounts after BOOT_COMPLETED.</li>
+ *   <li>A watchdog re-verifies every two seconds that audio is playing and its position
+ *       is advancing: it first nudges a stalled player back with {@code start()} (no
+ *       audible gap) and only then re-prepares. Failures retry with backoff instead of
+ *       {@code stopSelf()} - a missing file right after boot is normal, because storage
+ *       mounts after BOOT_COMPLETED.</li>
  * </ul>
  */
 public class PlaybackService extends Service implements MediaPlayer.OnPreparedListener,
-        MediaPlayer.OnCompletionListener, MediaPlayer.OnErrorListener, MediaPlayer.OnInfoListener,
+        MediaPlayer.OnCompletionListener, MediaPlayer.OnSeekCompleteListener,
+        MediaPlayer.OnErrorListener, MediaPlayer.OnInfoListener,
         AudioManager.OnAudioFocusChangeListener {
 
     private static final String TAG = "Mp3Looper";
@@ -64,15 +66,22 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
     private static final int MSG_FORCE_RESTART = 2;
     private static final int MSG_CHECK = 3;
     private static final int MSG_STOP = 4;
+    private static final int MSG_SEAM_CHECK = 5;
 
     /** How often the watchdog verifies that audio is really going out. */
-    private static final long CHECK_INTERVAL_MS = 20_000L;
+    private static final long CHECK_INTERVAL_MS = 2_000L;
     /** Safety net in case the whole process gets killed and START_STICKY never runs. */
     private static final long RESTART_ALARM_MS = 5 * 60_000L;
     /** Used when a background start is denied: try again shortly via the alarm. */
     private static final long BACKGROUND_RETRY_MS = 10_000L;
-    /** A freshly started player may briefly report "not playing" at a loop seam. */
-    private static final long ALIVE_GRACE_MS = 10_000L;
+    /** Extra time allowed for codec/seek work before the expected end-of-file seam. */
+    private static final long SEAM_GRACE_MS = 1_000L;
+    /** If neither onCompletion nor onSeekComplete arrives, force the restart ourselves. */
+    private static final long SEEK_CALLBACK_FALLBACK_MS = 750L;
+    /** Avoid treating a brief decoder transition at startup as a stalled player. */
+    private static final long ALIVE_GRACE_MS = 1_000L;
+    /** A playing flag without position progress for this long means the decoder stalled. */
+    private static final long MAX_POSITION_STALL_MS = 10_000L;
     private static final long TOAST_THROTTLE_MS = 60_000L;
     private static final long RESUME_AFTER_FOCUS_MS = 1_000L;
     /** A player that needs reviving this often is broken: re-prepare instead. */
@@ -92,6 +101,10 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
     private PowerManager.WakeLock wakeLock;
     private String currentPath;
     private boolean prepared;
+    private boolean restartAfterSeek;
+    private int durationMs;
+    private int lastPositionMs;
+    private long lastProgressAt;
     private int failureCount;
     private int reviveCount;
     private long lastStartedAt;
@@ -210,33 +223,57 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
 
     @Override
     public void onPrepared(MediaPlayer player) {
-        // Kept for completeness: prepare() is synchronous here, so start() happens
-        // inline. An async callback must never be the only thing that starts audio.
-        try {
-            if (!player.isPlaying()) {
-                player.start();
-            }
-        } catch (IllegalStateException exception) {
-            Log.w(TAG, "start() from onPrepared failed", exception);
+        if (player != mediaPlayer || sIsPlaying) {
+            return;
+        }
+        prepared = true;
+        if (!startPlayer(player)) {
+            retryLater(R.string.error_cannot_play);
         }
     }
 
     @Override
     public void onCompletion(MediaPlayer player) {
-        // Safety net for devices that ignore setLooping(true).
+        if (player != mediaPlayer || !prepared) {
+            return;
+        }
         Log.i(TAG, "Completion reached, closing the loop");
+        restartAtBeginning(player);
+    }
+
+    @Override
+    public void onSeekComplete(MediaPlayer player) {
+        if (player != mediaPlayer || !restartAfterSeek) {
+            return;
+        }
+        worker.removeMessages(MSG_SEAM_CHECK);
+        restartAfterSeek = false;
+        if (!startPlayer(player)) {
+            retryLater(R.string.error_cannot_play);
+        }
+    }
+
+    private void restartAtBeginning(MediaPlayer player) {
+        if (restartAfterSeek) {
+            return;
+        }
+        restartAfterSeek = true;
         try {
             player.seekTo(0);
-            player.start();
-            lastStartedAt = SystemClock.elapsedRealtime();
+            worker.removeMessages(MSG_SEAM_CHECK);
+            worker.sendEmptyMessageDelayed(MSG_SEAM_CHECK, SEEK_CALLBACK_FALLBACK_MS);
         } catch (Exception exception) {
-            Log.w(TAG, "seekTo/start after completion failed, re-preparing", exception);
+            restartAfterSeek = false;
+            Log.w(TAG, "Seek to loop boundary failed, re-preparing", exception);
             send(MSG_PLAY, 0L);
         }
     }
 
     @Override
     public boolean onError(MediaPlayer player, int what, int extra) {
+        if (player != mediaPlayer) {
+            return true;
+        }
         Log.w(TAG, "MediaPlayer error what=" + what + " extra=" + extra);
         // Never give up: the audio server dying, a temporary file lock or an exotic
         // codec hiccup all recover on a later attempt.
@@ -285,7 +322,12 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
                     break;
                 case MSG_CHECK:
                     target.evaluatePlayback(false);
-                    target.scheduleWatchdog();
+                    if (target.prepared) {
+                        target.scheduleWatchdog();
+                    }
+                    break;
+                case MSG_SEAM_CHECK:
+                    target.verifyLoopSeam();
                     break;
                 case MSG_STOP:
                     target.releasePlayer();
@@ -317,14 +359,62 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
             return;
         }
         handler.removeMessages(MSG_CHECK);
-        handler.sendEmptyMessageDelayed(MSG_CHECK, CHECK_INTERVAL_MS);
+        handler.sendEmptyMessageDelayed(MSG_CHECK, watchdogIntervalMs());
         RestartScheduler.scheduleOnce(this, RESTART_ALARM_MS);
+    }
+
+    private long watchdogIntervalMs() {
+        if (durationMs > 0 && durationMs <= CHECK_INTERVAL_MS * 2L) {
+            return Math.max(100L, Math.min(CHECK_INTERVAL_MS, durationMs / 4L));
+        }
+        return CHECK_INTERVAL_MS;
+    }
+
+    private void scheduleSeamCheck() {
+        Handler handler = worker;
+        if (handler == null || !prepared || durationMs <= 0) {
+            return;
+        }
+        handler.removeMessages(MSG_SEAM_CHECK);
+        long dueAt = lastStartedAt + durationMs + SEAM_GRACE_MS;
+        long delayMs = Math.max(CHECK_INTERVAL_MS, dueAt - SystemClock.elapsedRealtime());
+        handler.sendEmptyMessageDelayed(MSG_SEAM_CHECK, delayMs);
+    }
+
+    private void verifyLoopSeam() {
+        MediaPlayer player = mediaPlayer;
+        if (restartAfterSeek) {
+            if (player == null || !prepared) {
+                send(MSG_PLAY, 0L);
+                return;
+            }
+            Log.w(TAG, "Seek callback missing; forcing the loop restart");
+            restartAfterSeek = false;
+            if (!startPlayer(player)) {
+                retryLater(R.string.error_cannot_play);
+            }
+            return;
+        }
+        if (player == null || !prepared) {
+            evaluatePlayback(false);
+            return;
+        }
+
+        durationMs = readDuration(player);
+        if (isLoopAlive(currentPath)) {
+            scheduleSeamCheck();
+            return;
+        }
+
+        Log.w(TAG, "Playback did not cross the expected loop seam; restarting");
+        restartAtBeginning(player);
     }
 
     private void removeWatchdog() {
         Handler handler = worker;
         if (handler != null) {
             handler.removeMessages(MSG_CHECK);
+            handler.removeMessages(MSG_SEAM_CHECK);
         }
     }
 
@@ -380,41 +470,72 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
     private void play(String path) {
         releasePlayer();
         currentPath = path;
-        MediaPlayer player;
         try {
-            player = new MediaPlayer();
+            MediaPlayer player = new MediaPlayer();
+            mediaPlayer = player;
             player.setAudioStreamType(AudioManager.STREAM_MUSIC);
             player.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
             player.setOnPreparedListener(this);
             player.setOnCompletionListener(this);
+            player.setOnSeekCompleteListener(this);
             player.setOnErrorListener(this);
             player.setOnInfoListener(this);
             player.setDataSource(path);
             // Synchronous prepare keeps the state machine simple and, since this runs
             // on a worker thread, it cannot block the UI.
             player.prepare();
+            durationMs = readDuration(player);
+            prepared = true;
+            if (!startPlayer(player)) {
+                startFailed(path, new IllegalStateException("MediaPlayer.start() failed"));
+                return;
+            }
+            reviveCount = 0;
+            Log.i(TAG, "Looping " + path);
+        } catch (Exception exception) {
+            startFailed(path, exception);
+        } catch (OutOfMemoryError error) {
+            startFailed(path, error);
+        }
+    }
+
+    private int readDuration(MediaPlayer player) {
+        try {
+            int value = player.getDuration();
+            return value > 0 ? value : durationMs;
+        } catch (Exception exception) {
+            return durationMs;
+        }
+    }
+
+    private int readPosition(MediaPlayer player) {
+        try {
+            return player.getCurrentPosition();
+        } catch (Exception exception) {
+            return -1;
+        }
+    }
+
+    private boolean startPlayer(MediaPlayer player) {
+        try {
             safeSetLooping(player);
             player.start();
-
-            mediaPlayer = player;
             prepared = true;
             failureCount = 0;
-            reviveCount = 0;
-            lastStartedAt = SystemClock.elapsedRealtime();
+            durationMs = readDuration(player);
+            lastPositionMs = readPosition(player);
+            lastProgressAt = SystemClock.elapsedRealtime();
+            lastStartedAt = lastProgressAt;
             sIsPlaying = true;
             sLastError = null;
             acquireWakeLock();
             requestAudioFocus();
             scheduleWatchdog();
-            Log.i(TAG, "Looping " + path);
-        } catch (IOException exception) {
-            startFailed(path, exception);
-        } catch (IllegalStateException exception) {
-            startFailed(path, exception);
-        } catch (IllegalArgumentException exception) {
-            startFailed(path, exception);
-        } catch (OutOfMemoryError error) {
-            startFailed(path, error);
+            scheduleSeamCheck();
+            return true;
+        } catch (Exception exception) {
+            Log.w(TAG, "Could not start the prepared player", exception);
+            return false;
         }
     }
 
@@ -428,7 +549,7 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
         noteError(messageResId);
         releasePlayer();
         // No watchdog while there is no player: the backoff timer below is the driver,
-        // otherwise the 20s check would defeat the whole point of backing off.
+        // otherwise the periodic check would defeat the whole point of backing off.
         removeWatchdog();
         send(MSG_PLAY, nextRetryDelayMs());
         RestartScheduler.scheduleOnce(this, RESTART_ALARM_MS);
@@ -449,38 +570,51 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
         if (player == null || !prepared || !path.equals(currentPath)) {
             return false;
         }
-        if (SystemClock.elapsedRealtime() - lastStartedAt < ALIVE_GRACE_MS) {
+        if (restartAfterSeek) {
             return true;
         }
+        long now = SystemClock.elapsedRealtime();
         try {
-            return player.isPlaying();
+            if (!player.isPlaying()) {
+                return false;
+            }
+            int positionMs = readPosition(player);
+            if (positionMs >= 0) {
+                observePlaybackPosition(positionMs, now);
+            }
+            if (now - lastStartedAt < ALIVE_GRACE_MS) {
+                return true;
+            }
+            return positionMs < 0 || now - lastProgressAt <= MAX_POSITION_STALL_MS;
         } catch (IllegalStateException exception) {
             Log.w(TAG, "isPlaying() threw, treating player as dead", exception);
             return false;
         }
     }
 
+    private void observePlaybackPosition(int positionMs, long now) {
+        if (lastPositionMs < 0 || positionMs != lastPositionMs) {
+            if (lastPositionMs >= 0 && positionMs < lastPositionMs) {
+                lastStartedAt = now;
+            }
+            lastPositionMs = positionMs;
+            lastProgressAt = now;
+        }
+    }
+
     /** Second recovery step: start() again on the existing prepared player. */
     private boolean revivePlayer() {
         MediaPlayer player = mediaPlayer;
-        if (player == null || reviveCount >= MAX_REVIVE_ATTEMPTS) {
+        if (player == null || reviveCount >= MAX_REVIVE_ATTEMPTS || restartAfterSeek) {
             return false;
         }
         reviveCount++;
-        try {
-            player.start();
-            prepared = true;
-            failureCount = 0;
-            lastStartedAt = SystemClock.elapsedRealtime();
-            sIsPlaying = true;
-            sLastError = null;
-            acquireWakeLock();
-            scheduleWatchdog();
+        if (startPlayer(player)) {
+            Log.i(TAG, "Resumed a stalled player without re-preparing");
             return true;
-        } catch (Exception exception) {
-            Log.w(TAG, "Revive failed, will re-prepare", exception);
-            return false;
         }
+        Log.w(TAG, "Revive failed, will re-prepare");
+        return false;
     }
 
     private long nextRetryDelayMs() {
@@ -490,7 +624,13 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
     }
 
     private void releasePlayer() {
+        removeWatchdog();
         prepared = false;
+        restartAfterSeek = false;
+        durationMs = 0;
+        lastPositionMs = -1;
+        lastProgressAt = 0L;
+        lastStartedAt = 0L;
         sIsPlaying = false;
         reviveCount = 0;
         currentPath = null;
@@ -500,6 +640,7 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
             try {
                 player.setOnErrorListener(null);
                 player.setOnCompletionListener(null);
+                player.setOnSeekCompleteListener(null);
                 player.setOnPreparedListener(null);
                 player.setOnInfoListener(null);
                 player.stop();
@@ -614,6 +755,9 @@ public class PlaybackService extends Service implements MediaPlayer.OnPreparedLi
                 .setContentIntent(contentIntent)
                 .setOngoing(true)
                 .setWhen(0L);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setChannelId(CHANNEL_ID);
+        }
 
         Notification notification;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {

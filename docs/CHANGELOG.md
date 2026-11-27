@@ -3,6 +3,33 @@
 Keep a section per release: what changed and **why** (the "why" is what saves the next
 person). Newest first.
 
+## 1.4 — versionCode 14 (2026-11-27)
+
+Reliable indefinite looping, including legacy devices that finish the MP3 after one pass.
+
+### Playback (`PlaybackService`)
+
+- Native looping is now backed by an asynchronous completion recovery:
+  `seekTo(0)` → `onSeekComplete()` → `start()`, with a 750 ms fallback when the seek
+  callback never arrives.
+- The playback watchdog now runs every 2 seconds (faster for very short clips) and
+  verifies that `isPlaying()` is true and the reported position keeps advancing. A
+  frozen decoder is treated as a failure after 10 seconds rather than trusted forever.
+- Duration metadata is refreshed around each expected loop boundary, and an
+  underestimated VBR duration no longer truncates a healthy player.
+- Callbacks from released players can no longer restart or release a newer player.
+- Restart/revive paths reapply native looping, refresh timing state, and reacquire
+  wake/audio-focus protections instead of merely calling `start()`.
+- Fixed a modern-Android foreground-service crash by assigning the notification
+  channel to the notification itself.
+
+### Keep-alive
+
+- Wakeup broadcasts now always ask the idempotent service to verify real playback;
+  the cached `isPlaying()` flag is no longer treated as proof that audio advances.
+- The regular restart alarm is scheduled before attempting a background start so a
+  denied start can replace it with the shorter 10-second retry.
+
 ## 1.3 — versionCode 13 (2026-11-20)
 
 Reliability overhaul: the three reported symptoms — "sometimes it doesn't open",

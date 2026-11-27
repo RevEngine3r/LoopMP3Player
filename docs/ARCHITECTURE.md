@@ -80,10 +80,13 @@ the UI reads (`sIsPlaying`, `sLastError`) is `static volatile`.
 
 | Constant | Value | Purpose |
 | --- | --- | --- |
-| `CHECK_INTERVAL_MS` | 20 s | watchdog: is audio really going out? |
+| `CHECK_INTERVAL_MS` | 2 s | watchdog: is audio really going out? (faster for clips ≤ 4 s) |
+| `SEEK_CALLBACK_FALLBACK_MS` | 750 ms | restart even if the seek callback is lost |
+| `SEAM_GRACE_MS` | 1 s | codec/seek allowance around the expected loop boundary |
 | `RETRY_DELAYS_MS` | 3 s → 10 min | backoff after any failed attempt |
 | `RESTART_ALARM_MS` | 5 min | alarm that survives a process kill |
-| `ALIVE_GRACE_MS` | 10 s | do not trust `isPlaying()` right after a start |
+| `ALIVE_GRACE_MS` | 1 s | do not trust `isPlaying()` right after a start |
+| `MAX_POSITION_STALL_MS` | 10 s | a non-advancing position means the decoder stalled |
 | `MAX_REVIVE_ATTEMPTS` | 3 | then stop nudging and re-prepare |
 | `TOAST_THROTTLE_MS` | 60 s | never spam the user with retries |
 
